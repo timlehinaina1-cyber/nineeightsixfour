@@ -1,0 +1,19 @@
+# Signing keys & local credentials (NEVER commit)
+*.jks
+*.keystore
+keystore.properties
+local.properties
+
+# Built APKs / AABs
+*.apk
+*.aab
+
+# Gradle & IDE files
+.gradle/
+.kotlin/
+build/
+app/build/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
