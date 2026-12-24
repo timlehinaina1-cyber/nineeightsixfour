@@ -81,18 +81,38 @@ class PartialClipDownloader(private val context: Context) {
         try {
             val media3EndProgress = if (outputFormat == OutputFormat.AUDIO_MP3) 0.78f else 0.95f
             when (media.type) {
-                MediaType.HLS -> downloadHlsSection(
-                    media = media,
-                    startMs = startMs,
-                    endMs = endMs,
-                    targetHeight = if (audioOnly) null else targetHeight,
-                    audioPlaylistUrl = audioPlaylistUrl,
-                    audioOnly = audioOnly,
-                    workDir = workDir,
-                    outputFile = media3Output,
-                    media3EndProgress = media3EndProgress,
-                    onProgress = onProgress
-                )
+                MediaType.HLS -> {
+                    val customResult = runCatching {
+                        downloadHlsSection(
+                            media = media,
+                            startMs = startMs,
+                            endMs = endMs,
+                            targetHeight = if (audioOnly) null else targetHeight,
+                            audioPlaylistUrl = audioPlaylistUrl,
+                            audioOnly = audioOnly,
+                            workDir = workDir,
+                            outputFile = media3Output,
+                            media3EndProgress = media3EndProgress,
+                            onProgress = onProgress
+                        )
+                    }
+                    if (customResult.isFailure) {
+                        // Fallback to Media3's native HLS engine (same engine that plays the preview)
+                        onProgress(ClipProgress("Switching to direct HLS clipper...", 0.15f))
+                        runMedia3Clip(
+                            sourceUri = Uri.parse(media.url),
+                            headers = media.headers,
+                            clipStartMs = startMs,
+                            clipEndMs = endMs,
+                            targetHeight = if (audioOnly) null else targetHeight,
+                            audioOnly = audioOnly,
+                            outputPath = media3Output.absolutePath,
+                            progressStart = 0.15f,
+                            progressEnd = media3EndProgress,
+                            onProgress = onProgress
+                        )
+                    }
+                }
                 MediaType.DASH, MediaType.DIRECT_VIDEO -> {
                     val label = if (audioOnly) "Extracting audio section..." else "Fetching & clipping selected section..."
                     onProgress(ClipProgress(label, 0.1f))

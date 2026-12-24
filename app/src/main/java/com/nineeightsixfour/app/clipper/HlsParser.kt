@@ -1,5 +1,6 @@
 package com.nineeightsixfour.app.clipper
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URI
@@ -47,11 +48,11 @@ object HlsParser {
     ): HlsPlaylistResult {
         val reqBuilder = Request.Builder().url(playlistUrl)
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        val body = client.newCall(reqBuilder.build()).execute().use { resp ->
+        val (finalUrl, body) = client.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code} fetching playlist")
-            resp.body?.string().orEmpty()
+            resp.request.url.toString() to resp.body?.string().orEmpty()
         }
-        return parse(playlistUrl, body)
+        return parse(finalUrl, body)
     }
 
     fun parse(baseUrl: String, content: String): HlsPlaylistResult {
@@ -181,7 +182,9 @@ object HlsParser {
     }
 
     fun resolveUrl(baseUrl: String, relative: String): String {
-        if (relative.startsWith("http://") || relative.startsWith("https://")) return relative
-        return runCatching { URI(baseUrl).resolve(relative).toString() }.getOrDefault(relative)
+        val clean = relative.trim()
+        if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
+        baseUrl.toHttpUrlOrNull()?.resolve(clean)?.toString()?.let { return it }
+        return runCatching { URI(baseUrl).resolve(clean).toString() }.getOrDefault(clean)
     }
 }
