@@ -145,7 +145,22 @@ fun BrowserApp(initialUrl: String) {
     fun addDetected(media: DetectedMedia) {
         if (detectedList.none { it.url == media.url }) {
             android.util.Log.d("NineEightSixFour", "Detected ${media.type}: ${media.url}")
-            detectedList.add(0, media)
+            val isMasterLike = media.url.contains("master", ignoreCase = true) ||
+                media.url.contains("token=", ignoreCase = true)
+            if (isMasterLike || detectedList.isEmpty()) {
+                detectedList.add(0, media)
+            } else {
+                // Keep master playlists ahead of individual variant playlists (e.g. index_1280x720.m3u8)
+                val firstNonMaster = detectedList.indexOfFirst { existing ->
+                    !existing.url.contains("master", ignoreCase = true) &&
+                        !existing.url.contains("token=", ignoreCase = true)
+                }
+                if (firstNonMaster >= 0) {
+                    detectedList.add(firstNonMaster, media)
+                } else {
+                    detectedList.add(media)
+                }
+            }
         }
     }
 

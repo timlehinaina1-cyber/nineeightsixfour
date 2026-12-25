@@ -398,6 +398,9 @@ class PartialClipDownloader(private val context: Context) {
                 segBytes = decryptAes128(segBytes, keyBytes, key.ivHex, seg.mediaSequence)
             }
 
+            // Unwrap PNG-disguised MPEG-TS segments (KWP1 / TIKTIKPX / iTXt / PNG-prefixed TS)
+            segBytes = PngSegmentUnwrapper.unwrapIfPng(segBytes)
+
             val ext = if (mapUrl != null) "m4s" else "ts"
             val segFileName = "${prefix}_seg_${idx}.$ext"
             File(workDir, segFileName).writeBytes(segBytes)

@@ -20,7 +20,8 @@ object MediaSniffer {
 
     private val probeKeywords = listOf(
         "videoplayback", "mime=video", "manifest", "playlist",
-        "hls", "m3u8", "mpd", "master", "stream", "media"
+        "hls", "m3u8", "mpd", "master", "stream", "media",
+        "fmrpl", "tiktikpx", "finished.txt"
     )
 
     private val adDomainKeywords = listOf(
@@ -88,6 +89,11 @@ object MediaSniffer {
         // Skip obvious static assets when there is no Range header
         if (ext in ignoredExtensions && !lowerUrl.contains("m3u8") && !lowerUrl.contains("mpd")) {
             return false
+        }
+
+        // Allow probing disguised HLS playlists served with .txt extension (e.g. soccerfull.net /fmrpl/*.txt)
+        if (path.endsWith(".txt") && !path.endsWith("robots.txt") && !path.endsWith("ads.txt")) {
+            return true
         }
 
         return probeKeywords.any { lowerUrl.contains(it) }
