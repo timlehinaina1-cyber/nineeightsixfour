@@ -4,6 +4,7 @@ import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
+import java.net.URI
 
 object AdBlocker {
 
@@ -134,12 +135,35 @@ object AdBlocker {
         "/ads/vast",
         "/vast.xml",
         "/vmap.xml",
+        "/pop?",
+        "/popunder",
         "popunder",
         "popads",
+        "zoneid=",
+        "bannerid=",
+        "aff_id=",
+        "adurl=",
+        "click.php",
+        "go.php",
+        "out.php",
+        "pop.js",
+        "adserver",
         "prebid",
         "ad_status.js",
         "googlesyndication",
         "doubleclick"
+    )
+
+    private val twoPartTlds = setOf(
+        "co.uk", "org.uk", "gov.uk", "ac.uk",
+        "com.au", "net.au", "org.au",
+        "com.ng", "org.ng", "gov.ng",
+        "co.nz", "co.za", "co.jp", "co.in",
+        "com.br", "com.mx", "com.tr", "com.sg"
+    )
+
+    private val searchEngineLabels = listOf(
+        "google.", "bing.", "duckduckgo.", "yahoo.", "yandex."
     )
 
     fun isBlockedHost(host: String?): Boolean {
@@ -153,6 +177,47 @@ object AdBlocker {
             dot = h.indexOf('.', dot + 1)
         }
         return false
+    }
+
+    fun baseDomain(host: String?): String {
+        val h = host?.lowercase()?.trimEnd('.') ?: return ""
+        if (h.isEmpty()) return ""
+        val parts = h.split('.').filter { it.isNotEmpty() }
+        if (parts.size <= 2) return h
+        val lastTwo = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
+        return if (lastTwo in twoPartTlds && parts.size >= 3) {
+            "${parts[parts.size - 3]}.$lastTwo"
+        } else {
+            lastTwo
+        }
+    }
+
+    private fun extractHostJvm(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        return runCatching { URI(url).host }.getOrNull()
+    }
+
+    /**
+     * Returns true when a top-level navigation jumps from a non-search http(s) page
+     * to a different registrable base domain (classic popunder / ad redirect hijack).
+     */
+    fun isCrossDomainRedirect(currentPageUrl: String, targetUrl: String?): Boolean {
+        if (targetUrl.isNullOrBlank()) return false
+        val curLower = currentPageUrl.lowercase()
+        val tgtLower = targetUrl.lowercase()
+        if (!curLower.startsWith("http://") && !curLower.startsWith("https://")) return false
+        if (!tgtLower.startsWith("http://") && !tgtLower.startsWith("https://")) return false
+
+        val curHost = extractHostJvm(currentPageUrl)?.lowercase() ?: return false
+        val tgtHost = extractHostJvm(targetUrl)?.lowercase() ?: return false
+
+        // Allow clicking results from search engines
+        if (searchEngineLabels.any { curHost.contains(it) }) return false
+
+        val curBase = baseDomain(curHost)
+        val tgtBase = baseDomain(tgtHost)
+        if (curBase.isEmpty() || tgtBase.isEmpty()) return false
+        return curBase != tgtBase
     }
 
     fun shouldBlockRequest(request: WebResourceRequest): Boolean {
@@ -169,7 +234,7 @@ object AdBlocker {
         if (url.isNullOrBlank()) return false
         val lower = url.lowercase()
         if (lower.startsWith("intent://") || lower.startsWith("market://")) return true
-        val host = runCatching { Uri.parse(url).host }.getOrNull()
+        val host = extractHostJvm(url) ?: runCatching { Uri.parse(url).host }.getOrNull()
         return isBlockedHost(host)
     }
 
@@ -185,13 +250,30 @@ object AdBlocker {
     }
 
     /**
-     * Lightweight popup defuser (similar to 1DM's window.open-defuser.js)
-     * that blocks spam popunders when clicking Play on embedded video sites.
+     * Popup & overlay-hijack defuser injected early (onPageStarted + onPageFinished):
+     * - Blocks window.open() calls targeting a different hostname or about:blank
+     * - Blocks capture-phase clicks on <a target="_blank"> pointing to a different base domain
+     *   on non-search pages (stops invisible overlays over video Play buttons)
      */
     const val POPUP_DEFUSER_JS: String = """
         (function() {
           if (window.__9864PopupDefuser) return;
           window.__9864PopupDefuser = true;
+
+          function baseDomain(host) {
+            var h = String(host || '').toLowerCase().replace(/\.$/, '');
+            var parts = h.split('.').filter(Boolean);
+            if (parts.length <= 2) return h;
+            var lastTwo = parts[parts.length - 2] + '.' + parts[parts.length - 1];
+            var twoPart = { 'co.uk':1, 'org.uk':1, 'gov.uk':1, 'ac.uk':1, 'com.au':1, 'net.au':1, 'org.au':1, 'com.ng':1, 'co.nz':1, 'co.za':1, 'co.jp':1, 'co.in':1, 'com.br':1, 'com.mx':1, 'com.tr':1, 'com.sg':1 };
+            return (twoPart[lastTwo] && parts.length >= 3) ? (parts[parts.length - 3] + '.' + lastTwo) : lastTwo;
+          }
+
+          function isSearchHost(host) {
+            var h = String(host || '').toLowerCase();
+            return /(^|\.)(google|bing|duckduckgo|yahoo|yandex)\./.test(h);
+          }
+
           var origOpen = window.open;
           window.open = function(url) {
             try {
@@ -205,6 +287,24 @@ object AdBlocker {
             }
             return origOpen.apply(this, arguments);
           };
+
+          document.addEventListener('click', function(e) {
+            try {
+              if (isSearchHost(location.hostname)) return;
+              var el = e.target;
+              while (el && el.tagName !== 'A') el = el.parentElement;
+              if (!el || !el.href) return;
+              if (el.target && String(el.target).toLowerCase() === '_blank') {
+                var targetHost = new URL(el.href, location.href).hostname;
+                var curBase = baseDomain(location.hostname);
+                var tgtBase = baseDomain(targetHost);
+                if (curBase && tgtBase && curBase !== tgtBase) {
+                  e.preventDefault();
+                  e.stopImmediatePropagation();
+                }
+              }
+            } catch (err) {}
+          }, true);
         })();
     """
 }

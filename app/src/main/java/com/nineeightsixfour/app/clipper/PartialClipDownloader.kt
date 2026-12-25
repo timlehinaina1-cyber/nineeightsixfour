@@ -8,6 +8,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -97,20 +98,37 @@ class PartialClipDownloader(private val context: Context) {
                         )
                     }
                     if (customResult.isFailure) {
+                        val customError = customResult.exceptionOrNull()
+                        // Clean any partial output file before attempting fallback
+                        if (media3Output.exists()) media3Output.delete()
+
                         // Fallback to Media3's native HLS engine (same engine that plays the preview)
                         onProgress(ClipProgress("Switching to direct HLS clipper...", 0.15f))
-                        runMedia3Clip(
-                            sourceUri = Uri.parse(media.url),
-                            headers = media.headers,
-                            clipStartMs = startMs,
-                            clipEndMs = endMs,
-                            targetHeight = if (audioOnly) null else targetHeight,
-                            audioOnly = audioOnly,
-                            outputPath = media3Output.absolutePath,
-                            progressStart = 0.15f,
-                            progressEnd = media3EndProgress,
-                            onProgress = onProgress
-                        )
+                        val fallbackResult = runCatching {
+                            runMedia3Clip(
+                                sourceUri = Uri.parse(media.url),
+                                headers = media.headers,
+                                clipStartMs = startMs,
+                                clipEndMs = endMs,
+                                targetHeight = if (audioOnly) null else targetHeight,
+                                audioOnly = audioOnly,
+                                outputPath = media3Output.absolutePath,
+                                progressStart = 0.15f,
+                                progressEnd = media3EndProgress,
+                                mimeType = MimeTypes.APPLICATION_M3U8,
+                                onProgress = onProgress
+                            )
+                        }
+                        if (fallbackResult.isFailure) {
+                            val fbErr = fallbackResult.exceptionOrNull()
+                            val detail = buildString {
+                                append(customError?.message ?: "HLS segment download failed")
+                                if (fbErr != null) {
+                                    append(" | Fallback failed: ${fbErr.message ?: fbErr.javaClass.simpleName}")
+                                }
+                            }
+                            throw IllegalStateException(detail, fbErr ?: customError)
+                        }
                     }
                 }
                 MediaType.DASH, MediaType.DIRECT_VIDEO -> {
@@ -126,6 +144,7 @@ class PartialClipDownloader(private val context: Context) {
                         outputPath = media3Output.absolutePath,
                         progressStart = 0.1f,
                         progressEnd = media3EndProgress,
+                        mimeType = mimeTypeFor(media.type),
                         onProgress = onProgress
                     )
                 }
@@ -223,6 +242,7 @@ class PartialClipDownloader(private val context: Context) {
                     outputPath = outputFile.absolutePath,
                     progressStart = 0.62f,
                     progressEnd = media3EndProgress,
+                    mimeType = MimeTypes.APPLICATION_M3U8,
                     onProgress = onProgress
                 )
                 return@withContext
@@ -295,6 +315,7 @@ class PartialClipDownloader(private val context: Context) {
             outputPath = outputFile.absolutePath,
             progressStart = 0.62f,
             progressEnd = media3EndProgress,
+            mimeType = MimeTypes.APPLICATION_M3U8,
             onProgress = onProgress
         )
     }
@@ -351,7 +372,7 @@ class PartialClipDownloader(private val context: Context) {
             if (mapUrl != null) {
                 val localMapName = initMapCache.getOrPut(mapUrl) {
                     val name = "${prefix}_init_${initMapCache.size}.mp4"
-                    val bytes = fetchBytes(mapUrl, headers)
+                    val bytes = fetchBytes(mapUrl, headers, fallbackQuery = mediaPlaylist.playlistQuery)
                     File(workDir, name).writeBytes(bytes)
                     name
                 }
@@ -361,11 +382,19 @@ class PartialClipDownloader(private val context: Context) {
                 }
             }
 
-            var segBytes = fetchBytes(seg.url, headers)
+            var segBytes = fetchBytes(
+                url = seg.url,
+                headers = headers,
+                byteRangeLength = seg.byteRangeLength,
+                byteRangeOffset = seg.byteRangeOffset,
+                fallbackQuery = mediaPlaylist.playlistQuery
+            )
 
             val key = seg.key
             if (key != null && key.method == "AES-128" && key.uri != null) {
-                val keyBytes = keyCache.getOrPut(key.uri) { fetchBytes(key.uri, headers) }
+                val keyBytes = keyCache.getOrPut(key.uri) {
+                    fetchBytes(key.uri, headers, fallbackQuery = mediaPlaylist.playlistQuery)
+                }
                 segBytes = decryptAes128(segBytes, keyBytes, key.ivHex, seg.mediaSequence)
             }
 
@@ -396,6 +425,7 @@ class PartialClipDownloader(private val context: Context) {
         outputPath: String,
         progressStart: Float,
         progressEnd: Float,
+        mimeType: String? = null,
         onProgress: (ClipProgress) -> Unit
     ) = withContext(Dispatchers.Main) {
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -410,6 +440,11 @@ class PartialClipDownloader(private val context: Context) {
 
         val mediaItem = MediaItem.Builder()
             .setUri(sourceUri)
+            .apply {
+                if (!mimeType.isNullOrBlank()) {
+                    setMimeType(mimeType)
+                }
+            }
             .setClippingConfiguration(
                 MediaItem.ClippingConfiguration.Builder()
                     .setStartPositionMs(clipStartMs)
@@ -492,12 +527,49 @@ class PartialClipDownloader(private val context: Context) {
         }
     }
 
-    private fun fetchBytes(url: String, headers: Map<String, String>): ByteArray {
-        val reqBuilder = Request.Builder().url(url)
-        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        return httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) error("HTTP ${resp.code} downloading segment")
-            resp.body?.bytes() ?: error("Empty response body")
+    private fun mimeTypeFor(type: MediaType): String = when (type) {
+        MediaType.HLS -> MimeTypes.APPLICATION_M3U8
+        MediaType.DASH -> MimeTypes.APPLICATION_MPD
+        MediaType.DIRECT_VIDEO -> MimeTypes.VIDEO_MP4
+    }
+
+    private fun fetchBytes(
+        url: String,
+        headers: Map<String, String>,
+        byteRangeLength: Long? = null,
+        byteRangeOffset: Long? = null,
+        fallbackQuery: String? = null
+    ): ByteArray {
+        fun buildRequest(targetUrl: String): Request {
+            val reqBuilder = Request.Builder().url(targetUrl)
+            headers.forEach { (k, v) ->
+                if (!k.equals("Range", ignoreCase = true)) {
+                    reqBuilder.header(k, v)
+                }
+            }
+            if (byteRangeLength != null && byteRangeLength > 0L) {
+                val start = (byteRangeOffset ?: 0L).coerceAtLeast(0L)
+                val end = start + byteRangeLength - 1L
+                reqBuilder.header("Range", "bytes=$start-$end")
+            }
+            return reqBuilder.build()
+        }
+
+        httpClient.newCall(buildRequest(url)).execute().use { resp ->
+            if (resp.isSuccessful || resp.code == 206) {
+                return resp.body?.bytes() ?: error("Empty response body")
+            }
+            if ((resp.code == 403 || resp.code == 404) && !fallbackQuery.isNullOrBlank() && !url.contains("?")) {
+                // Retry once with playlist query tokens appended (common on signed CDNs)
+                val retryUrl = "$url?$fallbackQuery"
+                httpClient.newCall(buildRequest(retryUrl)).execute().use { retryResp ->
+                    if (retryResp.isSuccessful || retryResp.code == 206) {
+                        return retryResp.body?.bytes() ?: error("Empty response body")
+                    }
+                    error("HTTP ${retryResp.code} downloading segment")
+                }
+            }
+            error("HTTP ${resp.code} downloading segment")
         }
     }
 

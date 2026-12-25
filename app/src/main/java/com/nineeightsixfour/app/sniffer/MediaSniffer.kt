@@ -13,6 +13,16 @@ object MediaSniffer {
         "ts", "m4s", "vtt", "srt", "key"
     )
 
+    private val probeIgnoreExtensions = setOf(
+        "js", "css", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico",
+        "woff", "woff2", "ttf", "otf", "vtt", "srt", "key", "m4s", "ts"
+    )
+
+    private val probeKeywords = listOf(
+        "videoplayback", "mime=video", "manifest", "playlist",
+        "hls", "m3u8", "mpd", "master", "stream", "media"
+    )
+
     private val adDomainKeywords = listOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "adservice.google", "imasdk.googleapis.com", "pubmatic.com",
@@ -31,7 +41,7 @@ object MediaSniffer {
         val host = request.url.host?.lowercase().orEmpty()
         if (adDomainKeywords.any { host.contains(it) }) return null
 
-        val accept = request.requestHeaders["Accept"]?.lowercase().orEmpty()
+        val accept = headerValue(request.requestHeaders, "Accept")?.lowercase().orEmpty()
         val mediaType = classifyUrl(url, accept) ?: return null
 
         val headers = buildHeaders(
@@ -47,6 +57,53 @@ object MediaSniffer {
             title = cleanTitle(pageTitle, url),
             pageUrl = pageUrl,
             headers = headers
+        )
+    }
+
+    /**
+     * Returns true for ambiguous non-static, non-ad requests that may be extensionless
+     * or fake-extension video streams (e.g. Range requests, /videoplayback, /manifest, etc.)
+     * so we can run a lightweight async MediaProbe.
+     */
+    fun shouldProbeRequest(request: WebResourceRequest): Boolean {
+        val url = request.url?.toString() ?: return false
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return false
+        if (request.isForMainFrame) return false
+
+        val host = request.url.host?.lowercase().orEmpty()
+        if (adDomainKeywords.any { host.contains(it) }) return false
+
+        val lowerUrl = url.lowercase()
+        val path = request.url.path?.lowercase().orEmpty()
+        val ext = path.substringAfterLast('.', "")
+
+        val hasRangeHeader = request.requestHeaders.keys.any { it.equals("Range", ignoreCase = true) }
+        if (hasRangeHeader) {
+            if (ext in probeIgnoreExtensions && !lowerUrl.contains("m3u8") && !lowerUrl.contains("mpd")) {
+                return false
+            }
+            return true
+        }
+
+        // Skip obvious static assets when there is no Range header
+        if (ext in ignoredExtensions && !lowerUrl.contains("m3u8") && !lowerUrl.contains("mpd")) {
+            return false
+        }
+
+        return probeKeywords.any { lowerUrl.contains(it) }
+    }
+
+    fun buildHeadersForRequest(
+        request: WebResourceRequest,
+        pageUrl: String,
+        userAgent: String
+    ): Map<String, String> {
+        val url = request.url?.toString().orEmpty()
+        return buildHeaders(
+            url = url,
+            pageUrl = pageUrl,
+            userAgent = userAgent,
+            requestHeaders = request.requestHeaders
         )
     }
 
@@ -81,6 +138,13 @@ object MediaSniffer {
         val lowerUrl = url.lowercase()
         val path = Uri.parse(lowerUrl).path.orEmpty()
         val ext = path.substringAfterLast('.', "")
+        val lowerMime = mimeOrAccept.lowercase()
+
+        // Allow explicit MIME types from JS response hooks even for fake extensions (e.g. .jpg/.txt)
+        if (lowerMime.contains("mpegurl")) return MediaType.HLS
+        if (lowerMime.contains("dash+xml")) return MediaType.DASH
+        if (lowerMime.startsWith("video/") && !lowerMime.contains("mp2t")) return MediaType.DIRECT_VIDEO
+
         if (ext in ignoredExtensions && !lowerUrl.contains(".m3u8") && !lowerUrl.contains(".mpd")) {
             return null
         }
@@ -88,16 +152,14 @@ object MediaSniffer {
         if (
             path.endsWith(".m3u8") ||
             lowerUrl.contains(".m3u8?") ||
-            lowerUrl.contains("format=m3u8") ||
-            mimeOrAccept.contains("mpegurl")
+            lowerUrl.contains("format=m3u8")
         ) {
             return MediaType.HLS
         }
 
         if (
             path.endsWith(".mpd") ||
-            lowerUrl.contains(".mpd?") ||
-            mimeOrAccept.contains("dash+xml")
+            lowerUrl.contains(".mpd?")
         ) {
             return MediaType.DASH
         }
@@ -107,13 +169,16 @@ object MediaSniffer {
             path.endsWith(".m4v") ||
             path.endsWith(".webm") ||
             lowerUrl.contains(".mp4?") ||
-            lowerUrl.contains(".webm?") ||
-            (mimeOrAccept.startsWith("video/") && !mimeOrAccept.contains("mp2t"))
+            lowerUrl.contains(".webm?")
         ) {
             return MediaType.DIRECT_VIDEO
         }
 
         return null
+    }
+
+    private fun headerValue(headers: Map<String, String>, name: String): String? {
+        return headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
     }
 
     private fun buildHeaders(
@@ -123,18 +188,25 @@ object MediaSniffer {
         requestHeaders: Map<String, String>
     ): Map<String, String> {
         val map = LinkedHashMap<String, String>()
-        map["User-Agent"] = requestHeaders["User-Agent"] ?: userAgent
+        map["User-Agent"] = headerValue(requestHeaders, "User-Agent") ?: userAgent
 
-        val referer = requestHeaders["Referer"] ?: pageUrl.takeIf { it.startsWith("http") }
+        val referer = headerValue(requestHeaders, "Referer") ?: pageUrl.takeIf { it.startsWith("http") }
         if (!referer.isNullOrBlank()) {
             map["Referer"] = referer
-            val parsed = Uri.parse(referer)
-            if (!parsed.scheme.isNullOrBlank() && !parsed.host.isNullOrBlank()) {
-                map["Origin"] = "${parsed.scheme}://${parsed.host}"
-            }
         }
 
-        val cookies = runCatching {
+        // Only preserve Origin if WebView actually sent it (fabricating Origin causes 403/404 on many CDNs)
+        val origin = headerValue(requestHeaders, "Origin")
+        if (!origin.isNullOrBlank()) {
+            map["Origin"] = origin
+        }
+
+        val authorization = headerValue(requestHeaders, "Authorization")
+        if (!authorization.isNullOrBlank()) {
+            map["Authorization"] = authorization
+        }
+
+        val cookies = headerValue(requestHeaders, "Cookie") ?: runCatching {
             val urlCookie = CookieManager.getInstance().getCookie(url)
             val pageCookie = if (pageUrl.startsWith("http")) CookieManager.getInstance().getCookie(pageUrl) else null
             urlCookie ?: pageCookie
@@ -156,28 +228,46 @@ object MediaSniffer {
 
     /**
      * 1DM-inspired injected JS agent:
+     * - Resets seen map whenever location.href changes (SPA multi-video support)
      * - Scans <video>/<source> elements (including inside open Shadow DOMs via attachShadow hook)
-     * - Hooks fetch() and XMLHttpRequest.open() to catch HLS/DASH/MP4 requests initiated by JS players
-     * - Walks React/Vue component props when <video> hides its real stream behind a blob: URL
+     * - Hooks fetch() responses & XMLHttpRequest load events to inspect final URL, Content-Type,
+     *   and #EXTM3U / <MPD magic prefixes
+     * - Scans performance.getEntriesByType('resource') for streams loaded before injection
+     * - Exposes window.__9864Rescan() for SPA route changes
      */
     const val INJECTED_SNIFFER_JS: String = """
         (function() {
-          if (window.__9864SnifferInstalled) return;
+          if (window.__9864SnifferInstalled) {
+            if (window.__9864Rescan) window.__9864Rescan();
+            return;
+          }
           window.__9864SnifferInstalled = true;
           var bridge = window.NineEightSixFourBridge;
           if (!bridge || typeof bridge.onMediaFound !== 'function') return;
 
+          var lastHref = location.href;
           var seen = Object.create(null);
+
+          function resetIfNavigated() {
+            if (location.href !== lastHref) {
+              lastHref = location.href;
+              seen = Object.create(null);
+            }
+          }
+
           function report(url, mime) {
             try {
+              resetIfNavigated();
               if (!url || typeof url !== 'string') return;
               var abs = new URL(url, location.href).href;
               if (!/^https?:\/\//i.test(abs)) return;
-              if (seen[abs]) return;
-              if (!/\.(m3u8|mpd|mp4|m4v|webm)(?:$|[?#])/i.test(abs) && !(mime && /(mpegurl|dash\+xml|^video\/)/i.test(mime))) {
-                return;
-              }
-              seen[abs] = true;
+              var key = abs + '|' + (mime || '');
+              if (seen[key]) return;
+              var hasExt = /\.(m3u8|mpd|mp4|m4v|webm)(?:$|[?#])/i.test(abs);
+              var hasMime = mime && /(mpegurl|dash\+xml|^video\/(?!mp2t))/i.test(mime);
+              if (!hasExt && !hasMime) return;
+              seen[key] = true;
+              seen[abs + '|'] = true;
               bridge.onMediaFound(abs, mime || '', document.title || '');
             } catch (e) {}
           }
@@ -210,6 +300,17 @@ object MediaSniffer {
             } catch (e) {}
           }
 
+          function scanPerformance() {
+            try {
+              if (!window.performance || !performance.getEntriesByType) return;
+              var entries = performance.getEntriesByType('resource');
+              for (var i = 0; i < entries.length; i++) {
+                var e = entries[i];
+                if (e && e.name) report(e.name, '');
+              }
+            } catch (e) {}
+          }
+
           function observeRoot(root) {
             if (!root || root.__9864Observed) return;
             root.__9864Observed = true;
@@ -236,6 +337,12 @@ object MediaSniffer {
             }
           }
 
+          window.__9864Rescan = function() {
+            resetIfNavigated();
+            scanRoot(document);
+            scanPerformance();
+          };
+
           if (Element.prototype.attachShadow) {
             var origAttach = Element.prototype.attachShadow;
             Element.prototype.attachShadow = function(init) {
@@ -252,14 +359,54 @@ object MediaSniffer {
                 var u = typeof input === 'string' ? input : (input && input.url);
                 if (u) report(u, '');
               } catch (e) {}
-              return origFetch.apply(this, arguments);
+              var p = origFetch.apply(this, arguments);
+              try {
+                if (p && typeof p.then === 'function') {
+                  p.then(function(res) {
+                    try {
+                      if (!res) return;
+                      var ct = res.headers && res.headers.get ? (res.headers.get('content-type') || '') : '';
+                      var finalUrl = res.url || '';
+                      if (finalUrl && ct) {
+                        report(finalUrl, ct);
+                      } else if (finalUrl) {
+                        report(finalUrl, '');
+                      }
+                    } catch (e) {}
+                  }, function() {});
+                }
+              } catch (e) {}
+              return p;
             };
           }
 
           if (window.XMLHttpRequest && XMLHttpRequest.prototype.open) {
             var origOpen = XMLHttpRequest.prototype.open;
             XMLHttpRequest.prototype.open = function(method, url) {
-              try { if (url) report(String(url), ''); } catch (e) {}
+              try {
+                if (url) report(String(url), '');
+                if (!this.__9864Hooked) {
+                  this.__9864Hooked = true;
+                  this.addEventListener('load', function() {
+                    try {
+                      var resUrl = this.responseURL || '';
+                      var ct = this.getResponseHeader ? (this.getResponseHeader('content-type') || '') : '';
+                      if (resUrl && ct) report(resUrl, ct);
+                      if (resUrl && (!this.responseType || this.responseType === 'text')) {
+                        var txt = this.responseText;
+                        if (txt && txt.length > 6 && txt.length < 500000) {
+                          var head = txt.slice(0, 64).trimStart();
+                          if (head.indexOf('#EXTM3U') === 0) {
+                            report(resUrl, 'application/vnd.apple.mpegurl');
+                          } else if (head.indexOf('<MPD') === 0 || (head.indexOf('<?xml') === 0 && txt.slice(0, 300).indexOf('<MPD') >= 0)) {
+                            report(resUrl, 'application/dash+xml');
+                          }
+                        }
+                      }
+                    } catch (e) {}
+                  });
+                }
+              } catch (e) {}
               return origOpen.apply(this, arguments);
             };
           }
@@ -267,6 +414,7 @@ object MediaSniffer {
           document.addEventListener('play', function(e) { scanElement(e.target); }, true);
           document.addEventListener('loadedmetadata', function(e) { scanElement(e.target); }, true);
           observeRoot(document);
+          scanPerformance();
         })();
     """
 }

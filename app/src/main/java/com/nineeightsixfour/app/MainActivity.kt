@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.nineeightsixfour.app.adblock.AdBlocker
 import com.nineeightsixfour.app.sniffer.DetectedMedia
+import com.nineeightsixfour.app.sniffer.MediaProbe
 import com.nineeightsixfour.app.sniffer.MediaSniffer
 import com.nineeightsixfour.app.sniffer.SnifferJsBridge
 import com.nineeightsixfour.app.storage.BrowserStorage
@@ -65,6 +66,10 @@ import com.nineeightsixfour.app.ui.theme.ObsidianColors
 import com.nineeightsixfour.app.ui.theme.ObsidianHaloTheme
 import com.nineeightsixfour.app.ui.theme.ObsidianTextStyles
 import com.nineeightsixfour.app.ui.theme.haloGlow
+import kotlinx.coroutines.launch
+import java.net.URI
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : ComponentActivity() {
 
@@ -104,6 +109,8 @@ fun BrowserApp(initialUrl: String) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val storage = remember { BrowserStorage(context) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
 
     var addressInput by remember { mutableStateOf(initialUrl) }
     var currentPageUrl by remember { mutableStateOf(initialUrl) }
@@ -112,6 +119,13 @@ fun BrowserApp(initialUrl: String) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
     var urlFieldFocused by remember { mutableStateOf(false) }
+
+    // Thread-safe refs for WebView IO thread (shouldInterceptRequest) & JS bridge thread
+    val pageUrlRef = remember { AtomicReference(initialUrl) }
+    val pageTitleRef = remember { AtomicReference("nineeightsixfour") }
+    val lastTopLevelUrlRef = remember { AtomicReference(initialUrl.substringBefore('#')) }
+    val userInitiatedNavHostRef = remember { AtomicReference<String?>(null) }
+    val allowedRedirectHosts = remember { Collections.synchronizedSet(HashSet<String>()) }
 
     var adBlockEnabled by remember { mutableStateOf(true) }
     var blockedCount by remember { mutableIntStateOf(0) }
@@ -134,6 +148,15 @@ fun BrowserApp(initialUrl: String) {
         }
     }
 
+    fun resetDetectedForNewPage(newUrl: String) {
+        val base = newUrl.substringBefore('#')
+        val prev = lastTopLevelUrlRef.getAndSet(base)
+        if (prev != base) {
+            detectedList.clear()
+            MediaProbe.resetCache()
+        }
+    }
+
     fun navigateTo(raw: String) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return
@@ -142,6 +165,8 @@ fun BrowserApp(initialUrl: String) {
             trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
             else -> "https://www.google.com/search?q=${android.net.Uri.encode(trimmed)}"
         }
+        val targetHost = runCatching { URI(target).host?.lowercase() }.getOrNull()
+        userInitiatedNavHostRef.set(targetHost)
         addressInput = target
         focusManager.clearFocus()
         webViewRef?.loadUrl(target)
@@ -160,6 +185,7 @@ fun BrowserApp(initialUrl: String) {
 
     Scaffold(
         containerColor = ObsidianColors.Background,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             Column(
                 modifier = Modifier
@@ -432,8 +458,8 @@ fun BrowserApp(initialUrl: String) {
                     val ua = settings.userAgentString
                     addJavascriptInterface(
                         SnifferJsBridge(
-                            getPageUrl = { currentPageUrl },
-                            getPageTitle = { currentPageTitle },
+                            getPageUrl = { pageUrlRef.get() },
+                            getPageTitle = { pageTitleRef.get() },
                             getUserAgent = { ua },
                             onDetected = { media -> post { addDetected(media) } }
                         ),
@@ -447,9 +473,11 @@ fun BrowserApp(initialUrl: String) {
 
                         override fun onReceivedTitle(view: WebView?, title: String?) {
                             if (!title.isNullOrBlank()) {
+                                pageTitleRef.set(title)
                                 currentPageTitle = title
-                                if (currentPageUrl.startsWith("http")) {
-                                    history = storage.addHistory(currentPageUrl, title)
+                                val pageUrl = pageUrlRef.get()
+                                if (pageUrl.startsWith("http")) {
+                                    history = storage.addHistory(pageUrl, title)
                                 }
                             }
                         }
@@ -471,27 +499,45 @@ fun BrowserApp(initialUrl: String) {
                     webViewClient = object : WebViewClient() {
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             if (!url.isNullOrBlank()) {
+                                pageUrlRef.set(url)
                                 currentPageUrl = url
                                 if (!urlFieldFocused) addressInput = url
                                 blockedCount = 0
+                                resetDetectedForNewPage(url)
                             }
                             canGoBack = view?.canGoBack() == true
+                            if (adBlockEnabledRef.value) {
+                                view?.evaluateJavascript(AdBlocker.POPUP_DEFUSER_JS, null)
+                            }
                         }
 
                         override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                             super.doUpdateVisitedHistory(view, url, isReload)
                             if (!url.isNullOrBlank()) {
+                                val prevBase = lastTopLevelUrlRef.get()
+                                val newBase = url.substringBefore('#')
+                                pageUrlRef.set(url)
                                 currentPageUrl = url
                                 if (!urlFieldFocused) addressInput = url
+                                if (prevBase != newBase) {
+                                    resetDetectedForNewPage(url)
+                                    view?.evaluateJavascript(MediaSniffer.INJECTED_SNIFFER_JS, null)
+                                    view?.evaluateJavascript("window.__9864Rescan && window.__9864Rescan();", null)
+                                    if (adBlockEnabledRef.value) {
+                                        view?.evaluateJavascript(AdBlocker.POPUP_DEFUSER_JS, null)
+                                    }
+                                }
                             }
                             canGoBack = view?.canGoBack() == true
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             if (!url.isNullOrBlank()) {
+                                pageUrlRef.set(url)
                                 currentPageUrl = url
                                 if (!urlFieldFocused) addressInput = url
-                                val pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: currentPageTitle
+                                val pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: pageTitleRef.get()
+                                pageTitleRef.set(pageTitle)
                                 currentPageTitle = pageTitle
                                 history = storage.addHistory(url, pageTitle)
                             }
@@ -507,9 +553,38 @@ fun BrowserApp(initialUrl: String) {
                             request: WebResourceRequest?
                         ): Boolean {
                             val targetUrl = request?.url?.toString()
-                            if (adBlockEnabledRef.value && AdBlocker.shouldBlockNavigation(targetUrl)) {
-                                post { blockedCount++ }
-                                return true
+                            if (adBlockEnabledRef.value && !targetUrl.isNullOrBlank()) {
+                                if (AdBlocker.shouldBlockNavigation(targetUrl)) {
+                                    post { blockedCount++ }
+                                    return true
+                                }
+                                if (AdBlocker.isCrossDomainRedirect(pageUrlRef.get(), targetUrl)) {
+                                    val targetHost = runCatching { URI(targetUrl).host?.lowercase() }.getOrNull().orEmpty()
+                                    val isUserAllowed = targetHost in allowedRedirectHosts ||
+                                        (targetHost.isNotEmpty() && targetHost == userInitiatedNavHostRef.get())
+                                    if (!isUserAllowed) {
+                                        post {
+                                            blockedCount++
+                                            val displayHost = targetHost.ifBlank { "external site" }
+                                            scope.launch {
+                                                snackbarHostState.currentSnackbarData?.dismiss()
+                                                val res = snackbarHostState.showSnackbar(
+                                                    message = "Blocked pop-up redirect to $displayHost",
+                                                    actionLabel = "Allow",
+                                                    duration = SnackbarDuration.Short
+                                                )
+                                                if (res == SnackbarResult.ActionPerformed) {
+                                                    if (targetHost.isNotEmpty()) {
+                                                        allowedRedirectHosts.add(targetHost)
+                                                        userInitiatedNavHostRef.set(targetHost)
+                                                    }
+                                                    webViewRef?.loadUrl(targetUrl)
+                                                }
+                                            }
+                                        }
+                                        return true
+                                    }
+                                }
                             }
                             return false
                         }
@@ -523,14 +598,33 @@ fun BrowserApp(initialUrl: String) {
                                     post { blockedCount++ }
                                     return AdBlocker.emptyResponse()
                                 }
+                                val pageUrl = pageUrlRef.get()
+                                val pageTitle = pageTitleRef.get()
                                 val media = MediaSniffer.inspectRequest(
                                     request = request,
-                                    pageUrl = currentPageUrl,
-                                    pageTitle = currentPageTitle,
+                                    pageUrl = pageUrl,
+                                    pageTitle = pageTitle,
                                     userAgent = ua
                                 )
                                 if (media != null) {
                                     post { addDetected(media) }
+                                } else if (MediaSniffer.shouldProbeRequest(request)) {
+                                    val probeUrl = request.url?.toString()
+                                    if (!probeUrl.isNullOrBlank()) {
+                                        val headers = MediaSniffer.buildHeadersForRequest(
+                                            request = request,
+                                            pageUrl = pageUrl,
+                                            userAgent = ua
+                                        )
+                                        MediaProbe.probeAsync(
+                                            url = probeUrl,
+                                            headers = headers,
+                                            pageUrl = pageUrl,
+                                            pageTitle = pageTitle
+                                        ) { detected ->
+                                            view?.post { addDetected(detected) }
+                                        }
+                                    }
                                 }
                             }
                             return super.shouldInterceptRequest(view, request)

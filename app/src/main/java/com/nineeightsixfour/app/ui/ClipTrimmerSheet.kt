@@ -23,6 +23,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -76,6 +78,7 @@ fun ClipTrimmerSheet(
     var progress by remember { mutableStateOf<ClipProgress?>(null) }
     var result by remember { mutableStateOf<ClipResult?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var previewError by remember(media) { mutableStateOf<String?>(null) }
 
     // Fetch HLS master variants & total duration upfront if HLS
     LaunchedEffect(media) {
@@ -123,21 +126,40 @@ fun ClipTrimmerSheet(
         }
     }
 
-    // Preview ExoPlayer using exact captured WebView headers
-    val exoPlayer = remember(activeMedia.url) {
+    // Keep ExoPlayer pointed at the master URL when an HLS variant has separate audio
+    // so preview stays audible while PartialClipDownloader fetches the chosen variant + audio.
+    val previewUrl = if (media.type == MediaType.HLS && selectedVariant?.audioUrl != null) {
+        media.url
+    } else {
+        activeMedia.url
+    }
+
+    val previewMimeType = when (media.type) {
+        MediaType.HLS -> MimeTypes.APPLICATION_M3U8
+        MediaType.DASH -> MimeTypes.APPLICATION_MPD
+        MediaType.DIRECT_VIDEO -> MimeTypes.VIDEO_MP4
+    }
+
+    // Preview ExoPlayer using exact captured WebView headers + explicit MIME type
+    val exoPlayer = remember(previewUrl) {
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setDefaultRequestProperties(activeMedia.headers)
+        val previewItem = MediaItem.Builder()
+            .setUri(Uri.parse(previewUrl))
+            .setMimeType(previewMimeType)
+            .build()
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .build().apply {
-                setMediaItem(MediaItem.fromUri(Uri.parse(activeMedia.url)))
+                setMediaItem(previewItem)
                 prepare()
                 playWhenReady = false
             }
     }
 
     DisposableEffect(exoPlayer) {
+        previewError = null
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val dur = exoPlayer.duration
@@ -151,6 +173,10 @@ fun ClipTrimmerSheet(
                         endMs = dur
                     }
                 }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                previewError = "Preview unavailable (${error.errorCodeName}) — you can still try downloading"
             }
         }
         exoPlayer.addListener(listener)
@@ -224,6 +250,19 @@ fun ClipTrimmerSheet(
             },
             update = { it.player = exoPlayer }
         )
+
+        previewError?.let { pErr ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+            ) {
+                Text(
+                    text = pErr,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
 
         // Output format: Video (.mp4) vs Audio (.mp3) vs Audio (.m4a)
         Row(

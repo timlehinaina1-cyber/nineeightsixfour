@@ -21,8 +21,8 @@ android {
         applicationId = "com.nineeightsixfour.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
     }
 
     signingConfigs {
@@ -90,4 +90,6 @@ dependencies {
 
     // Pure-Java LAME MP3 encoder (lightweight, zero native .so bloat)
     implementation("de.sciss:jump3r:1.0.5")
+
+    testImplementation("junit:junit:4.13.2")
 }

@@ -27,7 +27,9 @@ data class HlsSegment(
     val endSec: Double,
     val key: HlsKey?,
     val initMapUrl: String?,
-    val mediaSequence: Long
+    val mediaSequence: Long,
+    val byteRangeLength: Long? = null,
+    val byteRangeOffset: Long? = null
 )
 
 sealed class HlsPlaylistResult {
@@ -35,7 +37,8 @@ sealed class HlsPlaylistResult {
     data class Media(
         val segments: List<HlsSegment>,
         val totalDurationSec: Double,
-        val targetDuration: Int
+        val targetDuration: Int,
+        val playlistQuery: String? = null
     ) : HlsPlaylistResult()
 }
 
@@ -125,7 +128,11 @@ object HlsParser {
         var targetDuration = 10
         var elapsed = 0.0
         var pendingDuration: Double? = null
+        var pendingByteRangeLength: Long? = null
+        var pendingByteRangeOffset: Long? = null
+        val lastOffsetByUri = HashMap<String, Long>()
         var segIndex = 0
+        val playlistQuery = baseUrl.toHttpUrlOrNull()?.encodedQuery?.takeIf { it.isNotBlank() }
 
         for (line in lines) {
             when {
@@ -152,9 +159,24 @@ object HlsParser {
                 line.startsWith("#EXTINF:") -> {
                     pendingDuration = line.substringAfter(":").substringBefore(",").trim().toDoubleOrNull() ?: 0.0
                 }
+                line.startsWith("#EXT-X-BYTERANGE:") -> {
+                    val spec = line.substringAfter(":").trim()
+                    val lenPart = spec.substringBefore("@").trim()
+                    val offPart = if (spec.contains("@")) spec.substringAfter("@").trim() else null
+                    pendingByteRangeLength = lenPart.toLongOrNull()
+                    pendingByteRangeOffset = offPart?.toLongOrNull()
+                }
                 !line.startsWith("#") && pendingDuration != null -> {
                     val dur = pendingDuration
                     val url = resolveUrl(baseUrl, line)
+                    val brLen = pendingByteRangeLength
+                    val brOffset = if (brLen != null) {
+                        val resolvedOffset = pendingByteRangeOffset ?: lastOffsetByUri[url] ?: 0L
+                        lastOffsetByUri[url] = resolvedOffset + brLen
+                        resolvedOffset
+                    } else {
+                        null
+                    }
                     segments.add(
                         HlsSegment(
                             index = segIndex,
@@ -164,12 +186,16 @@ object HlsParser {
                             endSec = elapsed + dur,
                             key = currentKey,
                             initMapUrl = currentInitMap,
-                            mediaSequence = mediaSequence + segIndex
+                            mediaSequence = mediaSequence + segIndex,
+                            byteRangeLength = brLen,
+                            byteRangeOffset = brOffset
                         )
                     )
                     elapsed += dur
                     segIndex++
                     pendingDuration = null
+                    pendingByteRangeLength = null
+                    pendingByteRangeOffset = null
                 }
             }
         }
@@ -177,7 +203,8 @@ object HlsParser {
         return HlsPlaylistResult.Media(
             segments = segments,
             totalDurationSec = elapsed,
-            targetDuration = targetDuration
+            targetDuration = targetDuration,
+            playlistQuery = playlistQuery
         )
     }
 
