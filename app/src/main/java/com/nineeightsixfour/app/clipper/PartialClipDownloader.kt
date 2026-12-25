@@ -58,6 +58,8 @@ data class ClipResult(
     val sizeBytes: Long
 )
 
+private class CorruptedImageSegmentException(message: String) : IllegalStateException(message)
+
 class PartialClipDownloader(private val context: Context) {
 
     private val httpClient = OkHttpClient.Builder()
@@ -102,6 +104,9 @@ class PartialClipDownloader(private val context: Context) {
                     }
                     if (customResult.isFailure) {
                         val customError = customResult.exceptionOrNull()
+                        if (customError is CorruptedImageSegmentException) {
+                            throw customError
+                        }
                         // Clean any partial output file before attempting fallback
                         if (media3Output.exists()) media3Output.delete()
 
@@ -362,6 +367,7 @@ class PartialClipDownloader(private val context: Context) {
         val total = selected.size
         var lastWrittenMap: String? = null
         var writtenSegments = 0
+        var corruptedImageCount = 0
         var lastSegmentError: Throwable? = null
         var firstWrittenSegStartMs: Long? = null
 
@@ -406,6 +412,13 @@ class PartialClipDownloader(private val context: Context) {
                 // Unwrap PNG-disguised MPEG-TS segments (KWP1 / TIKTIKPX / iTXt / PNG-prefixed TS)
                 segBytes = PngSegmentUnwrapper.unwrapIfPng(segBytes)
 
+                if (PngSegmentUnwrapper.isUndecodedImage(segBytes)) {
+                    corruptedImageCount++
+                    throw CorruptedImageSegmentException(
+                        "This server's CDN returned corrupted image files (png2jpeg) instead of video — try switching to another video server on the page."
+                    )
+                }
+
                 val ext = if (mapUrl != null) "m4s" else "ts"
                 val segFileName = "${prefix}_seg_${idx}.$ext"
                 File(workDir, segFileName).writeBytes(segBytes)
@@ -432,7 +445,16 @@ class PartialClipDownloader(private val context: Context) {
         }
 
         if (writtenSegments == 0) {
+            if (corruptedImageCount > 0) {
+                throw CorruptedImageSegmentException(
+                    "This server's CDN returned corrupted image files (png2jpeg) instead of video — try switching to another video server on the page."
+                )
+            }
             throw lastSegmentError ?: IllegalStateException("All HLS $label segments failed")
+        }
+
+        if (corruptedImageCount > 0 && writtenSegments < total) {
+            Log.w("NineEightSixFour", "Skipped $corruptedImageCount corrupted image segment(s) (kept $writtenSegments/$total)")
         }
 
         localPlaylistLines.add("#EXT-X-ENDLIST")

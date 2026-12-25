@@ -35,6 +35,19 @@ object PngSegmentUnwrapper {
         return true
     }
 
+    fun isJpeg(bytes: ByteArray): Boolean {
+        return bytes.size >= 3 &&
+            bytes[0] == 0xFF.toByte() &&
+            bytes[1] == 0xD8.toByte() &&
+            bytes[2] == 0xFF.toByte()
+    }
+
+    /**
+     * Returns true if bytes are still a JPEG or raw PNG after unwrapping
+     * (e.g. a CDN re-compressed a PNG-wrapped segment into lossy JPEG via png2jpeg).
+     */
+    fun isUndecodedImage(bytes: ByteArray): Boolean = isJpeg(bytes) || isPng(bytes)
+
     fun unwrapIfPng(bytes: ByteArray): ByteArray {
         if (!isPng(bytes)) return bytes
 

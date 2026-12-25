@@ -2,7 +2,9 @@ package com.nineeightsixfour.app
 
 import com.nineeightsixfour.app.clipper.PngSegmentUnwrapper
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -116,5 +118,19 @@ class PngSegmentUnwrapperTest {
         val png = pngSignature + chunk1 + chunk0 + iend
         val decoded = PngSegmentUnwrapper.unwrapIfPng(png)
         assertArrayEquals(ts, decoded)
+    }
+
+    @Test
+    fun detectsCorruptedJpegAndRawPngAsUndecodedImage() {
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10)
+        val rawPng = pngSignature + ByteArray(32) { 0x00 }
+        val ts = fakeMpegTs(4)
+
+        assertTrue(PngSegmentUnwrapper.isJpeg(jpeg))
+        assertTrue(PngSegmentUnwrapper.isUndecodedImage(jpeg))
+        assertFalse(PngSegmentUnwrapper.isJpeg(rawPng))
+        assertTrue(PngSegmentUnwrapper.isUndecodedImage(rawPng))
+        assertFalse(PngSegmentUnwrapper.isJpeg(ts))
+        assertFalse(PngSegmentUnwrapper.isUndecodedImage(ts))
     }
 }
