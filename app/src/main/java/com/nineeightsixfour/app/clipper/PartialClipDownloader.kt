@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
+import com.nineeightsixfour.app.adblock.AdBlocker
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -30,6 +32,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
+import java.net.URI
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
@@ -358,6 +361,9 @@ class PartialClipDownloader(private val context: Context) {
 
         val total = selected.size
         var lastWrittenMap: String? = null
+        var writtenSegments = 0
+        var lastSegmentError: Throwable? = null
+        var firstWrittenSegStartMs: Long? = null
 
         selected.forEachIndexed { idx, seg ->
             val frac = progressStart + (idx.toFloat() / total) * (progressEnd - progressStart)
@@ -368,52 +374,72 @@ class PartialClipDownloader(private val context: Context) {
                 )
             )
 
-            val mapUrl = seg.initMapUrl
-            if (mapUrl != null) {
-                val localMapName = initMapCache.getOrPut(mapUrl) {
-                    val name = "${prefix}_init_${initMapCache.size}.mp4"
-                    val bytes = fetchBytes(mapUrl, headers, fallbackQuery = mediaPlaylist.playlistQuery)
-                    File(workDir, name).writeBytes(bytes)
-                    name
+            val segResult = runCatching {
+                val mapUrl = seg.initMapUrl
+                var localMapNameForSeg: String? = null
+                if (mapUrl != null) {
+                    val localMapName = initMapCache.getOrPut(mapUrl) {
+                        val name = "${prefix}_init_${initMapCache.size}.mp4"
+                        val bytes = fetchBytes(mapUrl, headers, fallbackQuery = mediaPlaylist.playlistQuery)
+                        File(workDir, name).writeBytes(bytes)
+                        name
+                    }
+                    localMapNameForSeg = localMapName
                 }
-                if (localMapName != lastWrittenMap) {
-                    localPlaylistLines.add("""#EXT-X-MAP:URI="$localMapName"""")
-                    lastWrittenMap = localMapName
+
+                var segBytes = fetchBytes(
+                    url = seg.url,
+                    headers = headers,
+                    byteRangeLength = seg.byteRangeLength,
+                    byteRangeOffset = seg.byteRangeOffset,
+                    fallbackQuery = mediaPlaylist.playlistQuery
+                )
+
+                val key = seg.key
+                if (key != null && key.method == "AES-128" && key.uri != null) {
+                    val keyBytes = keyCache.getOrPut(key.uri) {
+                        fetchBytes(key.uri, headers, fallbackQuery = mediaPlaylist.playlistQuery)
+                    }
+                    segBytes = decryptAes128(segBytes, keyBytes, key.ivHex, seg.mediaSequence)
                 }
+
+                // Unwrap PNG-disguised MPEG-TS segments (KWP1 / TIKTIKPX / iTXt / PNG-prefixed TS)
+                segBytes = PngSegmentUnwrapper.unwrapIfPng(segBytes)
+
+                val ext = if (mapUrl != null) "m4s" else "ts"
+                val segFileName = "${prefix}_seg_${idx}.$ext"
+                File(workDir, segFileName).writeBytes(segBytes)
+
+                if (localMapNameForSeg != null && localMapNameForSeg != lastWrittenMap) {
+                    localPlaylistLines.add("""#EXT-X-MAP:URI="$localMapNameForSeg"""")
+                    lastWrittenMap = localMapNameForSeg
+                }
+                localPlaylistLines.add("#EXTINF:${seg.durationSec},")
+                localPlaylistLines.add(segFileName)
+                if (firstWrittenSegStartMs == null) {
+                    firstWrittenSegStartMs = (seg.startSec * 1000.0).toLong()
+                }
+                writtenSegments++
             }
 
-            var segBytes = fetchBytes(
-                url = seg.url,
-                headers = headers,
-                byteRangeLength = seg.byteRangeLength,
-                byteRangeOffset = seg.byteRangeOffset,
-                fallbackQuery = mediaPlaylist.playlistQuery
-            )
-
-            val key = seg.key
-            if (key != null && key.method == "AES-128" && key.uri != null) {
-                val keyBytes = keyCache.getOrPut(key.uri) {
-                    fetchBytes(key.uri, headers, fallbackQuery = mediaPlaylist.playlistQuery)
-                }
-                segBytes = decryptAes128(segBytes, keyBytes, key.ivHex, seg.mediaSequence)
+            segResult.onFailure { err ->
+                lastSegmentError = err
+                Log.w(
+                    "NineEightSixFour",
+                    "Skipping failed segment ${idx + 1}/$total (${seg.url}): ${err.message}"
+                )
             }
+        }
 
-            // Unwrap PNG-disguised MPEG-TS segments (KWP1 / TIKTIKPX / iTXt / PNG-prefixed TS)
-            segBytes = PngSegmentUnwrapper.unwrapIfPng(segBytes)
-
-            val ext = if (mapUrl != null) "m4s" else "ts"
-            val segFileName = "${prefix}_seg_${idx}.$ext"
-            File(workDir, segFileName).writeBytes(segBytes)
-
-            localPlaylistLines.add("#EXTINF:${seg.durationSec},")
-            localPlaylistLines.add(segFileName)
+        if (writtenSegments == 0) {
+            throw lastSegmentError ?: IllegalStateException("All HLS $label segments failed")
         }
 
         localPlaylistLines.add("#EXT-X-ENDLIST")
         val localPlaylistFile = File(workDir, playlistFileName)
         localPlaylistFile.writeText(localPlaylistLines.joinToString("\n"))
 
-        val firstSegStartMs = (selected.first().startSec * 1000.0).toLong()
+        val firstSegStartMs = firstWrittenSegStartMs ?: (selected.first().startSec * 1000.0).toLong()
         return LocalPlaylistResult(localPlaylistFile, firstSegStartMs)
     }
 
@@ -543,10 +569,33 @@ class PartialClipDownloader(private val context: Context) {
         byteRangeOffset: Long? = null,
         fallbackQuery: String? = null
     ): ByteArray {
-        fun buildRequest(targetUrl: String): Request {
+        val refererHost = headers.entries
+            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+            ?.value
+            ?.let { runCatching { URI(it).host }.getOrNull() }
+        val userAgent = headers.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+
+        fun isCrossOriginCookie(targetUrl: String): Boolean {
+            if (refererHost.isNullOrBlank()) return false
+            val targetHost = runCatching { URI(targetUrl).host }.getOrNull() ?: return false
+            val refBase = AdBlocker.baseDomain(refererHost)
+            val tgtBase = AdBlocker.baseDomain(targetHost)
+            return refBase.isNotEmpty() && tgtBase.isNotEmpty() && refBase != tgtBase
+        }
+
+        fun buildRequest(targetUrl: String, cleanHeadersOnly: Boolean): Request {
             val reqBuilder = Request.Builder().url(targetUrl)
-            headers.forEach { (k, v) ->
-                if (!k.equals("Range", ignoreCase = true)) {
+            if (cleanHeadersOnly) {
+                if (!userAgent.isNullOrBlank()) {
+                    reqBuilder.header("User-Agent", userAgent)
+                }
+            } else {
+                val stripCookie = isCrossOriginCookie(targetUrl)
+                headers.forEach { (k, v) ->
+                    if (k.equals("Range", ignoreCase = true)) return@forEach
+                    if (stripCookie && k.equals("Cookie", ignoreCase = true)) return@forEach
                     reqBuilder.header(k, v)
                 }
             }
@@ -558,22 +607,51 @@ class PartialClipDownloader(private val context: Context) {
             return reqBuilder.build()
         }
 
-        httpClient.newCall(buildRequest(url)).execute().use { resp ->
+        fun shortTarget(targetUrl: String): String {
+            return runCatching {
+                val u = URI(targetUrl)
+                val path = (u.rawPath ?: "").take(48)
+                "${u.host}$path"
+            }.getOrDefault(targetUrl.take(64))
+        }
+
+        var lastCode = 0
+        var lastUrl = url
+
+        // Attempt 1: normal headers (with cross-origin Cookie stripped)
+        httpClient.newCall(buildRequest(url, cleanHeadersOnly = false)).execute().use { resp ->
             if (resp.isSuccessful || resp.code == 206) {
                 return resp.body?.bytes() ?: error("Empty response body")
             }
-            if ((resp.code == 403 || resp.code == 404) && !fallbackQuery.isNullOrBlank() && !url.contains("?")) {
-                // Retry once with playlist query tokens appended (common on signed CDNs)
+            lastCode = resp.code
+            lastUrl = resp.request.url.toString()
+        }
+
+        if (lastCode == 403 || lastCode == 404) {
+            // Attempt 2: append playlist query tokens if segment has none (signed CDNs)
+            if (!fallbackQuery.isNullOrBlank() && !url.contains("?")) {
                 val retryUrl = "$url?$fallbackQuery"
-                httpClient.newCall(buildRequest(retryUrl)).execute().use { retryResp ->
+                httpClient.newCall(buildRequest(retryUrl, cleanHeadersOnly = false)).execute().use { retryResp ->
                     if (retryResp.isSuccessful || retryResp.code == 206) {
                         return retryResp.body?.bytes() ?: error("Empty response body")
                     }
-                    error("HTTP ${retryResp.code} downloading segment")
+                    lastCode = retryResp.code
+                    lastUrl = retryResp.request.url.toString()
                 }
             }
-            error("HTTP ${resp.code} downloading segment")
+
+            // Attempt 3: clean headers (User-Agent only — strips foreign Referer/Origin/Cookie)
+            httpClient.newCall(buildRequest(url, cleanHeadersOnly = true)).execute().use { cleanResp ->
+                if (cleanResp.isSuccessful || cleanResp.code == 206) {
+                    return cleanResp.body?.bytes() ?: error("Empty response body")
+                }
+                lastCode = cleanResp.code
+                lastUrl = cleanResp.request.url.toString()
+            }
         }
+
+        Log.e("NineEightSixFour", "HTTP $lastCode downloading segment: $lastUrl")
+        error("HTTP $lastCode downloading segment (${shortTarget(lastUrl)})")
     }
 
     private fun decryptAes128(
