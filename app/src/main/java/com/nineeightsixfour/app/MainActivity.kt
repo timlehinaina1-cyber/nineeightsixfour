@@ -144,6 +144,7 @@ fun BrowserApp(initialUrl: String) {
 
     fun addDetected(media: DetectedMedia) {
         if (detectedList.none { it.url == media.url }) {
+            android.util.Log.d("NineEightSixFour", "Detected ${media.type}: ${media.url}")
             detectedList.add(0, media)
         }
     }
@@ -558,11 +559,12 @@ fun BrowserApp(initialUrl: String) {
                                     post { blockedCount++ }
                                     return true
                                 }
-                                if (AdBlocker.isCrossDomainRedirect(pageUrlRef.get(), targetUrl)) {
+                                if (request.isForMainFrame && AdBlocker.isCrossDomainRedirect(pageUrlRef.get(), targetUrl)) {
                                     val targetHost = runCatching { URI(targetUrl).host?.lowercase() }.getOrNull().orEmpty()
                                     val isUserAllowed = targetHost in allowedRedirectHosts ||
                                         (targetHost.isNotEmpty() && targetHost == userInitiatedNavHostRef.get())
                                     if (!isUserAllowed) {
+                                        android.util.Log.d("NineEightSixFour", "Blocked cross-domain main-frame redirect: $targetUrl")
                                         post {
                                             blockedCount++
                                             val displayHost = targetHost.ifBlank { "external site" }
